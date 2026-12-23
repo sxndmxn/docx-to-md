@@ -123,7 +123,10 @@ fn lists_nest_and_numbers_continue_and_restart() {
     ]
     .concat();
     let (md, _) = convert("lists", &body, &[("word/numbering.xml", numbering)]);
-    assert_eq!(md, "1. a\n    1. a1\n2. b\n\nbetween\n\n3. c\n1. again\n");
+    assert_eq!(
+        md,
+        "1. a\n    1. a1\n2. b\n\nbetween\n\n3. c\n\n<!-- -->\n\n1. again\n"
+    );
 }
 
 #[test]
@@ -217,4 +220,33 @@ fn empty_document_is_reported() {
     let (md, stderr) = convert("nothing", "", &[]);
     assert_eq!(md, "");
     assert!(stderr.contains("no text or images"), "{stderr}");
+}
+
+#[test]
+fn form_fields_are_reported() {
+    let body = para(r#"<w:r><w:fldChar w:fldCharType="begin"><w:ffData/></w:fldChar></w:r>"#);
+    let (_, stderr) = convert("form", &body, &[]);
+    assert!(stderr.contains("form fields"), "{stderr}");
+}
+
+#[test]
+fn deep_styles_part_does_not_crash() {
+    let styles = "<a>".repeat(100_000) + &"</a>".repeat(100_000);
+    let (md, _) = convert("deep_styles", &plain("ok"), &[("word/styles.xml", styles)]);
+    assert_eq!(md, "ok\n");
+}
+
+#[test]
+fn an_image_used_twice_is_written_once() {
+    let rels = r#"<Relationships><Relationship Id="i" Target="media/a.png"/></Relationships>"#;
+    let image = r#"<w:r><w:pict><v:imagedata xmlns:v="urn:schemas-microsoft-com:vml" r:id="i"/></w:pict></w:r>"#;
+    let (md, _) = convert(
+        "twice",
+        &para(&image.repeat(2)),
+        &[
+            ("word/_rels/document.xml.rels", rels.to_string()),
+            ("word/media/a.png", "bytes".to_string()),
+        ],
+    );
+    assert_eq!(md, "![image](assets/a.png)\n\n![image](assets/a.png)\n");
 }

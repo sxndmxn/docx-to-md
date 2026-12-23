@@ -3,9 +3,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
-use crate::docx::{DocxArchive, Relationship};
+use crate::docx::{DocxArchive, Relationship, parse_xml};
 use crate::embeds;
 use crate::markdown;
 
@@ -17,9 +17,6 @@ const NS_V: &str = "urn:schemas-microsoft-com:vml";
 const NS_M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
-/// Deeper XML than this is not a real document. The limit protects the stack.
-const MAX_DEPTH: usize = 256;
-
 const TRACKED: &str = "tracked changes: the output is the accepted version, without deleted text";
 
 /// Convert the main document to markdown, resolving all embeds.
@@ -29,12 +26,12 @@ pub fn convert_document(
     assets_dir: &Path,
 ) -> anyhow::Result<(String, Vec<String>)> {
     let xml = docx.read_xml(&docx.document_path)?;
-    let doc = parse(&xml).context("Failed to parse document.xml")?;
+    let doc = parse_xml(&xml).context("Failed to parse document.xml")?;
 
     let mut ctx = ConversionContext {
         docx,
         assets_dir,
-        image_names: HashMap::new(),
+        assets: embeds::Assets::default(),
         rels: docx.relationships.clone(),
         counters: HashMap::new(),
         restarted: HashSet::new(),
@@ -61,64 +58,10 @@ pub fn convert_document(
     Ok((output, ctx.warnings.into_iter().collect()))
 }
 
-/// Parse XML after a check of its depth.
-fn parse(xml: &str) -> anyhow::Result<Document<'_>> {
-    anyhow::ensure!(depth_is_safe(xml), "The XML is nested too deeply");
-    Ok(Document::parse(xml)?)
-}
-
-/// Count open elements. Comments, CDATA and quoted values can hold `<`, `>` and `/`.
-fn depth_is_safe(xml: &str) -> bool {
-    let mut depth = 0usize;
-    let mut rest = xml;
-    while let Some(start) = rest.find('<') {
-        rest = &rest[start..];
-        let skip_to = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")]
-            .iter()
-            .find(|(open, _)| rest.starts_with(open));
-        if let Some((open, close)) = skip_to {
-            let Some(end) = rest[open.len()..].find(close) else {
-                break;
-            };
-            rest = &rest[open.len() + end + close.len()..];
-            continue;
-        }
-
-        let mut quote = None;
-        let mut previous = '<';
-        let mut end = rest.len();
-        for (i, c) in rest.char_indices().skip(1) {
-            if let Some(q) = quote {
-                if c == q {
-                    quote = None;
-                }
-            } else if c == '"' || c == '\'' {
-                quote = Some(c);
-            } else if c == '>' {
-                end = i + 1;
-                break;
-            }
-            previous = c;
-        }
-
-        if rest.starts_with("</") {
-            depth = depth.saturating_sub(1);
-        } else if !rest.starts_with("<!") && previous != '/' {
-            depth += 1;
-            if depth > MAX_DEPTH {
-                return false;
-            }
-        }
-        rest = &rest[end..];
-    }
-    true
-}
-
 struct ConversionContext<'a> {
     docx: &'a DocxArchive,
     assets_dir: &'a Path,
-    /// Maps an asset file name to the archive entry that it holds
-    image_names: HashMap<String, String>,
+    assets: embeds::Assets,
     /// Relationships of the part that is being converted
     rels: HashMap<String, Relationship>,
     /// Maps (abstract list ID, level) → the last number used
@@ -133,8 +76,8 @@ struct ConversionContext<'a> {
 /// One block of Markdown
 enum Block {
     Text(String),
-    /// A list item and its nesting level
-    Item(usize, String),
+    /// A list item: nesting level, its number if the list is ordered, and text
+    Item(usize, Option<u64>, String),
     /// Lines of code. Adjacent ones share one fence.
     Code(String),
     /// Rows of cell text
@@ -261,7 +204,10 @@ impl ConversionContext<'_> {
         // A backslash at the end of a line is a Markdown line break.
         let text = text.lines().map(escape_line_start).collect::<Vec<_>>();
         match list {
-            Some((marker, level)) => Block::Item(level, format!("{marker} {}", text.join("\\\n"))),
+            Some((marker, level)) => {
+                let number = marker.strip_suffix('.').and_then(|n| n.parse().ok());
+                Block::Item(level, number, format!("{marker} {}", text.join("\\\n")))
+            }
             None => Block::Text(text.join("\\\n")),
         }
     }
@@ -410,6 +356,10 @@ impl ConversionContext<'_> {
                 if child.text().is_some_and(|t| t.contains("HYPERLINK")) {
                     self.warn("a link stored as a field keeps its text, but not its address");
                 }
+            } else if child.has_tag_name((NS_W, "fldChar")) {
+                if child.children().any(|n| n.has_tag_name((NS_W, "ffData"))) {
+                    self.warn("form fields (check boxes and drop-down lists) are not converted");
+                }
             } else if child.has_tag_name((NS_W, "commentReference")) {
                 self.warn("comments are not included");
             } else if let Some((kind, id)) = note_reference(&child) {
@@ -508,7 +458,7 @@ impl ConversionContext<'_> {
         let lines: Vec<String> = blocks
             .iter()
             .map(|block| match block {
-                Block::Text(text) | Block::Item(_, text) => text.replace("\\\n", "<br>"),
+                Block::Text(text) | Block::Item(_, _, text) => text.replace("\\\n", "<br>"),
                 Block::Code(code) => code_span(code),
                 // A nested table becomes "a / b; c / d".
                 Block::Table(rows) => rows
@@ -598,8 +548,7 @@ impl ConversionContext<'_> {
                 .insert(format!("image is missing from the file: {path}"));
             return Ok(());
         }
-        let md_path =
-            embeds::extract_image(self.docx, &path, self.assets_dir, &mut self.image_names)?;
+        let md_path = embeds::extract_image(self.docx, &path, self.assets_dir, &mut self.assets)?;
         content.push(format!("![{alt}]({})", link_target(&md_path)));
         Ok(())
     }
@@ -652,7 +601,7 @@ impl ConversionContext<'_> {
                     self.docx,
                     archive_path,
                     self.assets_dir,
-                    &mut self.image_names,
+                    &mut self.assets,
                 )?;
                 Ok(format!("![embedded]({})", link_target(&md_path)))
             }
@@ -686,7 +635,7 @@ impl ConversionContext<'_> {
                 continue;
             }
             let xml = self.docx.read_xml(&part)?;
-            let doc = parse(&xml).with_context(|| format!("Failed to parse {part}"))?;
+            let doc = parse_xml(&xml).with_context(|| format!("Failed to parse {part}"))?;
             self.rels = self.docx.relationships_of(&part)?;
             let mut done = HashSet::new();
             for id in ids {
@@ -723,11 +672,10 @@ impl ConversionContext<'_> {
             } else {
                 continue;
             };
-            let holds_text = self
-                .docx
-                .read_xml(name)
-                .ok()
-                .is_some_and(|xml| parse(&xml).is_ok_and(|doc| has_text(&doc.root_element())));
+            let holds_text =
+                self.docx.read_xml(name).ok().is_some_and(|xml| {
+                    parse_xml(&xml).is_ok_and(|doc| has_text(&doc.root_element()))
+                });
             if holds_text {
                 self.warnings.insert(message.to_string());
             }
@@ -1011,6 +959,8 @@ fn render_blocks(blocks: &[Block]) -> String {
     let mut code = String::new();
     // Level of the previous list item
     let mut list_level: Option<usize> = None;
+    // The last number at each level of the current list
+    let mut numbers: Vec<Option<u64>> = Vec::new();
 
     for (i, block) in blocks.iter().enumerate() {
         match block {
@@ -1032,10 +982,22 @@ fn render_blocks(blocks: &[Block]) -> String {
                 let _ = write!(out, "{text}\n\n");
                 list_level = None;
             }
-            Block::Item(level, text) => {
+            Block::Item(level, number, text) => {
                 // A list cannot start indented: Markdown would read it as code.
                 let level = (*level).min(list_level.map_or(0, |previous| previous + 1));
                 let indent = "    ".repeat(level);
+                if list_level.is_none() {
+                    numbers.clear();
+                }
+                // Markdown counts on by itself. A comment starts a new list,
+                // so a restarted number stays.
+                if let (Some(Some(last)), Some(number)) = (numbers.get(level), number)
+                    && *number != last.saturating_add(1)
+                {
+                    let _ = write!(out, "\n{indent}<!-- -->\n\n");
+                }
+                numbers.resize(level + 1, None);
+                numbers[level] = *number;
                 let text = text.replace('\n', &format!("\n{indent}    "));
                 let _ = writeln!(out, "{indent}{text}");
                 list_level = Some(level);
@@ -1107,18 +1069,4 @@ fn has_ancestor_tag(node: &Node, ns: &str, tag: &str) -> bool {
     node.ancestors()
         .skip(1)
         .any(|parent| parent.has_tag_name((ns, tag)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{MAX_DEPTH, depth_is_safe};
-
-    #[test]
-    fn hidden_end_tags_do_not_hide_the_depth() {
-        for decoy in ["<!--</z>-->", "<![CDATA[</z>]]>", "<b c=\"/>\"/>"] {
-            let deep = format!("<a>{decoy}").repeat(MAX_DEPTH + 1);
-            assert!(!depth_is_safe(&deep), "{decoy}");
-        }
-        assert!(depth_is_safe(&"<a x='/>'></a><b/>".repeat(MAX_DEPTH * 2)));
-    }
 }

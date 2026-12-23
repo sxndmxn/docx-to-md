@@ -6,8 +6,19 @@ use std::path::Path;
 use anyhow::Context;
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 
-use crate::docx::DocxArchive;
+use crate::docx::{DocxArchive, parse_xml};
 use crate::markdown;
+
+/// All extracted images together. It stops a small file from filling the disk.
+const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The images that are already in the assets folder
+#[derive(Default)]
+pub struct Assets {
+    /// Maps an archive path to the file name that holds it
+    names: HashMap<String, String>,
+    bytes: u64,
+}
 
 /// Extract an image from the archive and copy it to the assets directory.
 /// Returns the relative markdown path like `assets/image1.png`.
@@ -15,18 +26,28 @@ pub fn extract_image(
     docx: &DocxArchive,
     archive_path: &str,
     assets_dir: &Path,
-    used_names: &mut HashMap<String, String>,
+    assets: &mut Assets,
 ) -> anyhow::Result<String> {
+    if let Some(filename) = assets.names.get(archive_path) {
+        return Ok(format!("assets/{filename}"));
+    }
     let data = docx.read_file(archive_path)?;
+    assets.bytes += data.len() as u64;
+    anyhow::ensure!(
+        assets.bytes <= MAX_ASSET_BYTES,
+        "The images are too large (more than {MAX_ASSET_BYTES} bytes unpacked)"
+    );
 
     // Two images in different folders can have the same name. Keep both.
     let mut filename = file_name_of(archive_path);
     let mut number = 1;
-    while used_names.get(&filename).is_some_and(|p| p != archive_path) {
+    while assets.names.values().any(|used| *used == filename) {
         number += 1;
         filename = format!("{number}-{}", file_name_of(archive_path));
     }
-    used_names.insert(filename.clone(), archive_path.to_string());
+    assets
+        .names
+        .insert(archive_path.to_string(), filename.clone());
 
     std::fs::create_dir_all(assets_dir)
         .with_context(|| format!("Failed to create {}", assets_dir.display()))?;
@@ -274,7 +295,7 @@ fn extract_xlsx_comments(data: &[u8]) -> HashMap<String, HashMap<(usize, usize),
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
@@ -334,7 +355,7 @@ fn extract_xlsx_hyperlinks(data: &[u8]) -> HashMap<String, HashMap<(usize, usize
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
@@ -402,7 +423,7 @@ fn extract_xlsx_merged_cells(data: &[u8]) -> HashMap<String, Vec<MergeRange>> {
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
@@ -450,7 +471,7 @@ fn parse_rels_file(
         return map;
     };
 
-    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+    let Ok(doc) = parse_xml(&xml) else {
         return map;
     };
 

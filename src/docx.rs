@@ -7,6 +7,12 @@ use anyhow::Context;
 /// The largest size of one unpacked archive entry. It stops zip bombs.
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Deeper XML than this is not a real document. The limit protects the stack.
+const MAX_DEPTH: usize = 256;
+
+/// The largest XML tree. A small file can unpack to very many empty elements.
+const MAX_NODES: u32 = 10_000_000;
+
 /// The first bytes of an OLE file: a password-protected .docx or an old .doc.
 const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
@@ -79,6 +85,63 @@ fn read_limited(reader: impl Read, max: u64, name: &str) -> anyhow::Result<Vec<u
         "Archive entry is too large (more than {max} bytes unpacked): {name}"
     );
     Ok(buf)
+}
+
+/// Parse XML after a check of its depth.
+pub fn parse_xml(xml: &str) -> anyhow::Result<roxmltree::Document<'_>> {
+    anyhow::ensure!(depth_is_safe(xml), "The XML is nested too deeply");
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: MAX_NODES,
+        ..roxmltree::ParsingOptions::default()
+    };
+    Ok(roxmltree::Document::parse_with_options(xml, options)?)
+}
+
+/// Count open elements. Comments, CDATA and quoted values can hold `<`, `>` and `/`.
+fn depth_is_safe(xml: &str) -> bool {
+    let mut depth = 0usize;
+    let mut rest = xml;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let skip_to = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")]
+            .iter()
+            .find(|(open, _)| rest.starts_with(open));
+        if let Some((open, close)) = skip_to {
+            let Some(end) = rest[open.len()..].find(close) else {
+                break;
+            };
+            rest = &rest[open.len() + end + close.len()..];
+            continue;
+        }
+
+        let mut quote = None;
+        let mut previous = '<';
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices().skip(1) {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == '>' {
+                end = i + 1;
+                break;
+            }
+            previous = c;
+        }
+
+        if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !rest.starts_with("<!") && previous != '/' {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return false;
+            }
+        }
+        rest = &rest[end..];
+    }
+    true
 }
 
 /// Join a relationship target to the folder of its source part.
@@ -200,7 +263,7 @@ impl DocxArchive {
             return Ok(None);
         }
         let xml = self.read_xml("_rels/.rels")?;
-        let doc = roxmltree::Document::parse(&xml).context("Failed to parse _rels/.rels")?;
+        let doc = parse_xml(&xml).context("Failed to parse _rels/.rels")?;
         Ok(doc
             .descendants()
             .find(|n| {
@@ -217,7 +280,7 @@ impl DocxArchive {
         let Ok(xml) = self.read_xml(&self.sibling("numbering.xml")) else {
             return result;
         };
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             return result;
         };
 
@@ -282,7 +345,7 @@ impl DocxArchive {
         let Ok(xml) = self.read_xml(&self.sibling("styles.xml")) else {
             return result;
         };
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             return result;
         };
 
@@ -344,8 +407,7 @@ impl DocxArchive {
         }
 
         let xml = self.read_xml(&rels_path)?;
-        let doc = roxmltree::Document::parse(&xml)
-            .with_context(|| format!("Failed to parse {rels_path}"))?;
+        let doc = parse_xml(&xml).with_context(|| format!("Failed to parse {rels_path}"))?;
 
         for node in doc.descendants() {
             if node.tag_name().name() == "Relationship"
@@ -389,7 +451,7 @@ fn child_val<'a>(node: &roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> 
 
 #[cfg(test)]
 mod tests {
-    use super::{join_part, read_limited};
+    use super::{MAX_DEPTH, depth_is_safe, join_part, read_limited};
 
     #[test]
     fn entry_over_the_limit_is_an_error() {
@@ -406,5 +468,14 @@ mod tests {
         assert_eq!(join_part("word", "/media/a.png"), "media/a.png");
         assert_eq!(join_part("word", "../media/a.png"), "media/a.png");
         assert_eq!(join_part("word", "../../../a.png"), "a.png");
+    }
+
+    #[test]
+    fn hidden_end_tags_do_not_hide_the_depth() {
+        for decoy in ["<!--</z>-->", "<![CDATA[</z>]]>", "<b c=\"/>\"/>"] {
+            let deep = format!("<a>{decoy}").repeat(MAX_DEPTH + 1);
+            assert!(!depth_is_safe(&deep), "{decoy}");
+        }
+        assert!(depth_is_safe(&"<a x='/>'></a><b/>".repeat(MAX_DEPTH * 2)));
     }
 }
