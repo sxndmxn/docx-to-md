@@ -667,8 +667,13 @@ impl ConversionContext<'_> {
                     .insert(format!("{kind} text is missing from the file"));
                 continue;
             }
-            let xml = self.docx.read_xml(&part)?;
-            let doc = parse_xml(&xml).with_context(|| format!("Failed to parse {part}"))?;
+            // Damaged notes must not cost the whole document.
+            let xml = self.docx.read_xml(&part).unwrap_or_default();
+            let Ok(doc) = parse_xml(&xml) else {
+                self.warnings
+                    .insert(format!("{kind} text is not converted: {part} is damaged"));
+                continue;
+            };
             self.rels = self.docx.relationships_of(&part)?;
             let mut done = HashSet::new();
             for id in ids {

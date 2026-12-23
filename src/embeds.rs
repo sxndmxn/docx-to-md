@@ -130,7 +130,12 @@ pub fn extract_pdf(docx: &DocxArchive, archive_path: &str) -> anyhow::Result<Str
     let data = docx.read_file(archive_path)?;
 
     // The PDF library panics on some files.
-    let text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data))
+    // The silent hook keeps the raw panic message off the terminal.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data));
+    std::panic::set_hook(hook);
+    let text = result
         .map_err(|_| anyhow::anyhow!("The PDF reader failed: {archive_path}"))?
         .with_context(|| format!("Failed to extract text from PDF: {archive_path}"))?;
 

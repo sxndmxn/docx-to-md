@@ -413,12 +413,30 @@ fn huge_sheet_and_bad_pdf_are_skipped_with_a_warning() {
         text_cell("XFD1048576", "z")
     );
     let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+    let large = " ".repeat(33 * 1024 * 1024);
     for (name, file, data) in [
         ("huge_sheet", "a.xlsx", workbook(&cells)),
+        (
+            "large_entry",
+            "a.xlsx",
+            zipped(&[("xl/comments1.xml", &large)]),
+        ),
         ("bad_pdf", "a.pdf", pdf.to_vec()),
     ] {
         let (md, stderr) = convert_embedded(name, file, &data);
         assert_eq!(md, "before\n", "{name}");
         assert!(stderr.contains("not converted"), "{name}: {stderr}");
     }
+}
+
+#[test]
+fn damaged_footnotes_give_a_warning_not_a_failure() {
+    let body = para(&(run("text", "") + r#"<w:r><w:footnoteReference w:id="2"/></w:r>"#));
+    let (md, stderr) = convert(
+        "bad_notes",
+        &body,
+        &[("word/footnotes.xml", "<broken".to_string())],
+    );
+    assert_eq!(md, "text[^2]\n");
+    assert!(stderr.contains("is damaged"), "{stderr}");
 }
