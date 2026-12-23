@@ -33,3 +33,7 @@ The extracted Markdown represents document content, rather than the exact Word p
 ```bash
 cargo check --locked
 ```
+
+## License
+
+[MIT](LICENSE)
