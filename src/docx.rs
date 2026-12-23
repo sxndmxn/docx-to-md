@@ -14,6 +14,8 @@ pub struct Relationship {
 pub struct DocxArchive {
     data: Vec<u8>,
     pub relationships: HashMap<String, Relationship>,
+    /// Maps (numId, ilvl) → true if bullet (unordered), false if ordered
+    pub numbering_formats: HashMap<(i64, i64), bool>,
     file_list: Vec<String>,
 }
 
@@ -32,10 +34,12 @@ impl DocxArchive {
         };
 
         let relationships = Self::parse_relationships(&data)?;
+        let numbering_formats = Self::parse_numbering(&data);
 
         Ok(Self {
             data,
             relationships,
+            numbering_formats,
             file_list,
         })
     }
@@ -70,6 +74,91 @@ impl DocxArchive {
                 .strip_prefix('/')
                 .map_or_else(|| PathBuf::from("word").join(&rel.target), PathBuf::from)
         })
+    }
+
+    /// Parse `word/numbering.xml` to build a map of (numId, ilvl) → `is_bullet`.
+    fn parse_numbering(data: &[u8]) -> HashMap<(i64, i64), bool> {
+        let ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+        let cursor = std::io::Cursor::new(data);
+        let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+            return HashMap::new();
+        };
+        let Ok(mut file) = archive.by_name("word/numbering.xml") else {
+            return HashMap::new();
+        };
+
+        let mut xml = String::new();
+        if file.read_to_string(&mut xml).is_err() {
+            return HashMap::new();
+        }
+
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            return HashMap::new();
+        };
+
+        // Step 1: parse abstractNum definitions → abstractNumId -> [(ilvl, is_bullet)]
+        let mut abstract_defs: HashMap<i64, Vec<(i64, bool)>> = HashMap::new();
+
+        for node in doc.descendants() {
+            if node.has_tag_name((ns_w, "abstractNum")) {
+                let Some(id) = node
+                    .attribute((ns_w, "abstractNumId"))
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+
+                let mut levels = Vec::new();
+                for lvl in node.children() {
+                    if !lvl.has_tag_name((ns_w, "lvl")) {
+                        continue;
+                    }
+                    let Some(ilvl) = lvl
+                        .attribute((ns_w, "ilvl"))
+                        .and_then(|v| v.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    let num_fmt = lvl
+                        .children()
+                        .find(|n| n.has_tag_name((ns_w, "numFmt")))
+                        .and_then(|n| n.attribute((ns_w, "val")))
+                        .unwrap_or("");
+                    levels.push((ilvl, num_fmt == "bullet"));
+                }
+                abstract_defs.insert(id, levels);
+            }
+        }
+
+        // Step 2: map numId → abstractNumId, then flatten into (numId, ilvl) → is_bullet
+        let mut result = HashMap::new();
+        for node in doc.descendants() {
+            if node.has_tag_name((ns_w, "num")) {
+                let Some(num_id) = node
+                    .attribute((ns_w, "numId"))
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                let Some(abstract_id) = node
+                    .children()
+                    .find(|n| n.has_tag_name((ns_w, "abstractNumId")))
+                    .and_then(|n| n.attribute((ns_w, "val")))
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+
+                if let Some(levels) = abstract_defs.get(&abstract_id) {
+                    for &(ilvl, is_bullet) in levels {
+                        result.insert((num_id, ilvl), is_bullet);
+                    }
+                }
+            }
+        }
+
+        result
     }
 
     fn parse_relationships(data: &[u8]) -> anyhow::Result<HashMap<String, Relationship>> {

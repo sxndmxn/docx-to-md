@@ -20,11 +20,7 @@ pub fn convert_document(docx: &DocxArchive, assets_dir: &Path) -> anyhow::Result
     let doc = Document::parse(&xml).context("Failed to parse document.xml")?;
 
     let mut output = String::new();
-    let mut ctx = ConversionContext {
-        docx,
-        assets_dir,
-        list_depth: 0,
-    };
+    let mut ctx = ConversionContext { docx, assets_dir };
 
     let body = doc
         .descendants()
@@ -45,7 +41,21 @@ pub fn convert_document(docx: &DocxArchive, assets_dir: &Path) -> anyhow::Result
 struct ConversionContext<'a> {
     docx: &'a DocxArchive,
     assets_dir: &'a Path,
-    list_depth: usize,
+}
+
+#[derive(Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+struct RunFormat {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    code: bool,
+}
+
+enum ParagraphPart {
+    Run { text: String, format: RunFormat },
+    Preformatted(String),
 }
 
 fn convert_paragraph(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result<String> {
@@ -54,18 +64,32 @@ fn convert_paragraph(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result
     let p_pr = node.children().find(|n| n.has_tag_name((NS_W, "pPr")));
 
     let heading_level = p_pr.as_ref().and_then(get_heading_level);
-    let list_kind = p_pr.as_ref().and_then(get_list_kind);
+    let list_info = p_pr.as_ref().and_then(|pr| get_list_kind(pr, ctx.docx));
 
-    let mut text_parts = Vec::new();
+    let mut parts: Vec<ParagraphPart> = Vec::new();
     for child in node.children() {
         if child.has_tag_name((NS_W, "r")) {
-            text_parts.push(convert_run(&child));
+            let (text, format) = extract_run(&child);
+            if !text.is_empty() {
+                parts.push(ParagraphPart::Run { text, format });
+            }
         } else if child.has_tag_name((NS_W, "hyperlink")) {
-            text_parts.push(convert_hyperlink(&child, ctx));
+            let s = convert_hyperlink(&child, ctx);
+            if !s.is_empty() {
+                parts.push(ParagraphPart::Preformatted(s));
+            }
         }
     }
 
-    let text = text_parts.join("");
+    let merged = merge_adjacent_runs(parts);
+    let text: String = merged
+        .iter()
+        .map(|p| match p {
+            ParagraphPart::Run { text, format } => apply_format(text, format),
+            ParagraphPart::Preformatted(s) => s.clone(),
+        })
+        .collect();
+
     let embed_content = extract_embeds_from_paragraph(node, ctx)?;
 
     if text.is_empty() && embed_content.is_empty() {
@@ -78,8 +102,9 @@ fn convert_paragraph(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result
         line.push(' ');
     }
 
-    if let Some(kind) = &list_kind {
-        let indent = "  ".repeat(ctx.list_depth);
+    if let Some((kind, ilvl)) = &list_info {
+        let depth = usize::try_from(*ilvl).unwrap_or(0);
+        let indent = "  ".repeat(depth);
         line.push_str(&indent);
         match kind {
             ListKind::Ordered => line.push_str("1. "),
@@ -102,7 +127,8 @@ fn convert_paragraph(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result
     Ok(line)
 }
 
-fn convert_run(node: &Node) -> String {
+/// Extract raw text and formatting flags from a run, without applying markdown markers.
+fn extract_run(node: &Node) -> (String, RunFormat) {
     let mut text = String::new();
 
     for child in node.children() {
@@ -117,53 +143,92 @@ fn convert_run(node: &Node) -> String {
         }
     }
 
-    if text.is_empty() {
-        return String::new();
-    }
+    let mut format = RunFormat::default();
 
-    let r_pr = node.children().find(|n| n.has_tag_name((NS_W, "rPr")));
-
-    if let Some(pr) = r_pr {
-        let bold = pr.children().any(|n| n.has_tag_name((NS_W, "b")));
-        let italic = pr.children().any(|n| n.has_tag_name((NS_W, "i")));
-        let underline = pr
+    if let Some(pr) = node.children().find(|n| n.has_tag_name((NS_W, "rPr"))) {
+        format.bold = pr.children().any(|n| n.has_tag_name((NS_W, "b")));
+        format.italic = pr.children().any(|n| n.has_tag_name((NS_W, "i")));
+        format.underline = pr
             .children()
             .any(|n| n.has_tag_name((NS_W, "u")) && n.attribute((NS_W, "val")) != Some("none"));
-        let strike = pr.children().any(|n| n.has_tag_name((NS_W, "strike")));
-        let code = pr.children().any(|n| {
+        format.strike = pr.children().any(|n| n.has_tag_name((NS_W, "strike")));
+        format.code = pr.children().any(|n| {
             n.has_tag_name((NS_W, "rFonts"))
                 && n.attribute((NS_W, "ascii")).is_some_and(is_monospace_font)
         });
-
-        if code {
-            text = format!("`{text}`");
-        }
-        if bold && italic {
-            text = format!("***{text}***");
-        } else if bold {
-            text = format!("**{text}**");
-        } else if italic {
-            text = format!("*{text}*");
-        }
-        if underline {
-            text = format!("<u>{text}</u>");
-        }
-        if strike {
-            text = format!("~~{text}~~");
-        }
     }
 
-    text
+    (text, format)
+}
+
+/// Apply markdown formatting markers around text.
+fn apply_format(text: &str, fmt: &RunFormat) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut result = text.to_string();
+    if fmt.code {
+        result = format!("`{result}`");
+    }
+    if fmt.bold && fmt.italic {
+        result = format!("***{result}***");
+    } else if fmt.bold {
+        result = format!("**{result}**");
+    } else if fmt.italic {
+        result = format!("*{result}*");
+    }
+    if fmt.underline {
+        result = format!("<u>{result}</u>");
+    }
+    if fmt.strike {
+        result = format!("~~{result}~~");
+    }
+    result
+}
+
+/// Merge consecutive runs that share the same formatting into single runs.
+fn merge_adjacent_runs(parts: Vec<ParagraphPart>) -> Vec<ParagraphPart> {
+    let mut result: Vec<ParagraphPart> = Vec::new();
+    for part in parts {
+        match part {
+            ParagraphPart::Run { text, format } => {
+                if let Some(&mut ParagraphPart::Run {
+                    text: ref mut prev_text,
+                    format: ref prev_fmt,
+                }) = result.last_mut()
+                    && *prev_fmt == format
+                {
+                    prev_text.push_str(&text);
+                    continue;
+                }
+                result.push(ParagraphPart::Run { text, format });
+            }
+            other @ ParagraphPart::Preformatted(_) => result.push(other),
+        }
+    }
+    result
 }
 
 fn convert_hyperlink(node: &Node, ctx: &ConversionContext) -> String {
-    let mut text = String::new();
+    let mut parts: Vec<ParagraphPart> = Vec::new();
 
     for child in node.children() {
         if child.has_tag_name((NS_W, "r")) {
-            text.push_str(&convert_run(&child));
+            let (text, format) = extract_run(&child);
+            if !text.is_empty() {
+                parts.push(ParagraphPart::Run { text, format });
+            }
         }
     }
+
+    let merged = merge_adjacent_runs(parts);
+    let text: String = merged
+        .iter()
+        .map(|p| match p {
+            ParagraphPart::Run { text, format } => apply_format(text, format),
+            ParagraphPart::Preformatted(s) => s.clone(),
+        })
+        .collect();
 
     if let Some(rid) = node.attribute((NS_R, "id"))
         && let Some(rel) = ctx.docx.relationships.get(rid)
@@ -355,7 +420,8 @@ enum ListKind {
 }
 
 /// Detect list paragraphs via `w:numPr` (numbering XML) or paragraph style name.
-fn get_list_kind(p_pr: &Node) -> Option<ListKind> {
+/// Returns the list kind and indent level (0-based).
+fn get_list_kind(p_pr: &Node, docx: &DocxArchive) -> Option<(ListKind, i64)> {
     // Method 1: explicit w:numPr element (Word's native numbering)
     if let Some(num_pr) = p_pr.children().find(|n| n.has_tag_name((NS_W, "numPr"))) {
         let num_id = num_pr
@@ -364,17 +430,32 @@ fn get_list_kind(p_pr: &Node) -> Option<ListKind> {
             .and_then(|n| n.attribute((NS_W, "val")))
             .and_then(|v| v.parse::<i64>().ok());
 
+        let ilvl = num_pr
+            .children()
+            .find(|n| n.has_tag_name((NS_W, "ilvl")))
+            .and_then(|n| n.attribute((NS_W, "val")))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+
         // numId 0 means "no list"
         if num_id == Some(0) {
             return None;
         }
 
-        // Check ilvl for nesting depth hint; odd numId heuristic for ordered vs unordered
-        return Some(if num_id.is_some_and(|id| id % 2 == 0) {
-            ListKind::Ordered
-        } else {
-            ListKind::Unordered
-        });
+        // Look up the actual format from numbering.xml
+        if let Some(num_id) = num_id
+            && let Some(&is_bullet) = docx.numbering_formats.get(&(num_id, ilvl))
+        {
+            let kind = if is_bullet {
+                ListKind::Unordered
+            } else {
+                ListKind::Ordered
+            };
+            return Some((kind, ilvl));
+        }
+
+        // Fallback when numbering.xml lookup fails
+        return Some((ListKind::Unordered, ilvl));
     }
 
     // Method 2: paragraph style name (e.g. ListBullet, ListNumber, List Paragraph)
@@ -386,7 +467,7 @@ fn get_list_kind(p_pr: &Node) -> Option<ListKind> {
     let lower = style_val.to_lowercase();
 
     if lower.contains("listnumber") || lower.contains("list number") {
-        return Some(ListKind::Ordered);
+        return Some((ListKind::Ordered, 0));
     }
 
     if lower.contains("listbullet")
@@ -394,7 +475,7 @@ fn get_list_kind(p_pr: &Node) -> Option<ListKind> {
         || lower.contains("listparagraph")
         || lower.contains("list paragraph")
     {
-        return Some(ListKind::Unordered);
+        return Some((ListKind::Unordered, 0));
     }
 
     None
