@@ -75,7 +75,9 @@ fn strict_document_at_another_path_converts_and_keeps_both_images() {
     let rels = r#"<Relationships><Relationship Id="m" Type="http://x/officeDocument" Target="/other/main.xml"/></Relationships>"#;
     let part_rels = r#"<Relationships><Relationship Id="a" Target="media/i.png"/><Relationship Id="b" Target="more/i.png"/></Relationships>"#;
     let image = |id: &str| {
-        format!(r#"<w:r><w:drawing><wp:inline><a:blip r:embed="{id}"/></wp:inline></w:drawing></w:r>"#)
+        format!(
+            r#"<w:r><w:drawing><wp:inline><a:blip r:embed="{id}"/></wp:inline></w:drawing></w:r>"#
+        )
     };
     let xml = format!(
         r#"<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships" xmlns:wp="http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing" xmlns:a="http://purl.oclc.org/ooxml/drawingml/main"><w:body><w:p><w:r><w:t>strict text</w:t></w:r>{}{}</w:p></w:body></w:document>"#,
@@ -97,5 +99,8 @@ fn strict_document_at_another_path_converts_and_keeps_both_images() {
     let md = std::fs::read_to_string(out.join("document.md")).unwrap();
     assert!(md.contains("strict text"), "{md}");
     assert_eq!(std::fs::read(out.join("assets/i.png")).unwrap(), b"first");
-    assert_eq!(std::fs::read(out.join("assets/2-i.png")).unwrap(), b"second");
+    assert_eq!(
+        std::fs::read(out.join("assets/2-i.png")).unwrap(),
+        b"second"
+    );
 }

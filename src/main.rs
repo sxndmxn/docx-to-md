@@ -42,15 +42,17 @@ fn main() -> anyhow::Result<()> {
     // Create nothing on disk before the input opens without errors.
     let assets_dir = cli.output.join("assets");
     let docx = docx::DocxArchive::open(&cli.input)?;
-    let md = xml_parser::convert_document(&docx, &assets_dir)?;
+    let (md, warnings) = xml_parser::convert_document(&docx, &assets_dir)?;
 
     let target = cli.output.join("document.md");
     let replaced = target.exists();
     std::fs::create_dir_all(&cli.output)
         .with_context(|| format!("Failed to create output folder {}", cli.output.display()))?;
-    std::fs::write(&target, md)
-        .with_context(|| format!("Failed to write {}", target.display()))?;
+    std::fs::write(&target, md).with_context(|| format!("Failed to write {}", target.display()))?;
 
+    for warning in &warnings {
+        eprintln!("Warning: {warning}");
+    }
     if replaced {
         eprintln!("Replaced an existing file: {}", target.display());
     }

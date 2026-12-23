@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context;
 
@@ -34,14 +34,37 @@ const STRICT_NAMESPACES: [(&str, &str); 4] = [
 #[derive(Debug, Clone)]
 pub struct Relationship {
     pub target: String,
+    pub external: bool,
+}
+
+/// One level of a Word list
+#[derive(Debug, Clone)]
+pub struct ListLevel {
+    /// `numFmt`, for example `bullet`, `decimal` or `none`
+    pub format: String,
+    pub start: u64,
+    /// Lists with the same abstract ID continue one count
+    pub abstract_id: i64,
+    /// A new start value that applies when this list first appears
+    pub restart: Option<u64>,
+}
+
+/// The parts of a paragraph style that change the Markdown
+#[derive(Debug, Clone, Default)]
+pub struct Style {
+    pub heading: Option<usize>,
+    /// (numId, ilvl) when the style itself makes a list
+    pub numbering: Option<(i64, i64)>,
 }
 
 /// Represents an opened .docx archive with parsed relationships
 pub struct DocxArchive {
     data: Vec<u8>,
     pub relationships: HashMap<String, Relationship>,
-    /// Maps (numId, ilvl) → true if bullet (unordered), false if ordered
-    pub numbering_formats: HashMap<(i64, i64), bool>,
+    /// Maps (numId, ilvl) → the list level definition
+    pub numbering: HashMap<(i64, i64), ListLevel>,
+    /// Maps a paragraph style ID → what the style means for Markdown
+    pub styles: HashMap<String, Style>,
     file_list: Vec<String>,
     /// Archive path of the main document, usually `word/document.xml`
     pub document_path: String,
@@ -92,7 +115,10 @@ impl DocxArchive {
         let file_list = {
             let cursor = std::io::Cursor::new(&data);
             let archive = zip::ZipArchive::new(cursor).with_context(|| {
-                format!("Not a .docx file, or the file is damaged: {}", path.display())
+                format!(
+                    "Not a .docx file, or the file is damaged: {}",
+                    path.display()
+                )
             })?;
             (0..archive.len())
                 .filter_map(|i| archive.name_for_index(i).map(String::from))
@@ -102,7 +128,8 @@ impl DocxArchive {
         let mut docx = Self {
             data,
             relationships: HashMap::new(),
-            numbering_formats: HashMap::new(),
+            numbering: HashMap::new(),
+            styles: HashMap::new(),
             file_list,
             document_path: "word/document.xml".to_string(),
         };
@@ -116,8 +143,9 @@ impl DocxArchive {
             docx.document_path,
             path.display()
         );
-        docx.relationships = docx.parse_relationships()?;
-        docx.numbering_formats = docx.parse_numbering();
+        docx.relationships = docx.relationships_of(&docx.document_path)?;
+        docx.numbering = docx.parse_numbering();
+        docx.styles = docx.parse_styles();
 
         Ok(docx)
     }
@@ -156,19 +184,14 @@ impl DocxArchive {
 
     /// The folder of the main document, usually `word`.
     fn base_dir(&self) -> &str {
-        self.document_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+        self.document_path
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
     }
 
     /// The archive path of a part that sits next to the main document.
     pub fn sibling(&self, name: &str) -> String {
         join_part(self.base_dir(), name)
-    }
-
-    /// Get the archive path for a relationship ID
-    pub fn resolve_relationship(&self, rel_id: &str) -> Option<PathBuf> {
-        self.relationships
-            .get(rel_id)
-            .map(|rel| PathBuf::from(self.sibling(&rel.target)))
     }
 
     /// Find the main document through the package relationships.
@@ -188,84 +211,131 @@ impl DocxArchive {
             .map(|target| join_part("", target)))
     }
 
-    /// Parse `word/numbering.xml` to build a map of (numId, ilvl) → `is_bullet`.
-    fn parse_numbering(&self) -> HashMap<(i64, i64), bool> {
-        let ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-
+    /// Parse `numbering.xml` to build a map of (numId, ilvl) → list level.
+    fn parse_numbering(&self) -> HashMap<(i64, i64), ListLevel> {
+        let mut result = HashMap::new();
         let Ok(xml) = self.read_xml(&self.sibling("numbering.xml")) else {
-            return HashMap::new();
+            return result;
         };
-
         let Ok(doc) = roxmltree::Document::parse(&xml) else {
-            return HashMap::new();
+            return result;
         };
 
-        // Step 1: parse abstractNum definitions → abstractNumId -> [(ilvl, is_bullet)]
-        let mut abstract_defs: HashMap<i64, Vec<(i64, bool)>> = HashMap::new();
-
-        for node in doc.descendants() {
-            if node.has_tag_name((ns_w, "abstractNum")) {
-                let Some(id) = node
-                    .attribute((ns_w, "abstractNumId"))
-                    .and_then(|v| v.parse::<i64>().ok())
-                else {
-                    continue;
-                };
-
-                let mut levels = Vec::new();
-                for lvl in node.children() {
-                    if !lvl.has_tag_name((ns_w, "lvl")) {
-                        continue;
-                    }
-                    let Some(ilvl) = lvl
-                        .attribute((ns_w, "ilvl"))
-                        .and_then(|v| v.parse::<i64>().ok())
-                    else {
-                        continue;
-                    };
-                    let num_fmt = lvl
-                        .children()
-                        .find(|n| n.has_tag_name((ns_w, "numFmt")))
-                        .and_then(|n| n.attribute((ns_w, "val")))
-                        .unwrap_or("");
-                    levels.push((ilvl, num_fmt == "bullet"));
-                }
-                abstract_defs.insert(id, levels);
-            }
+        // abstractNumId → [(ilvl, format, start)]
+        let mut abstract_defs: HashMap<i64, Vec<(i64, String, u64)>> = HashMap::new();
+        for node in doc.descendants().filter(|n| is_w(n, "abstractNum")) {
+            let Some(id) = w_number(&node, "abstractNumId") else {
+                continue;
+            };
+            let levels = node
+                .children()
+                .filter(|n| is_w(n, "lvl"))
+                .filter_map(|lvl| {
+                    Some((
+                        w_number(&lvl, "ilvl")?,
+                        child_val(&lvl, "numFmt").unwrap_or_default().to_string(),
+                        child_val(&lvl, "start")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1),
+                    ))
+                })
+                .collect();
+            abstract_defs.insert(id, levels);
         }
 
-        // Step 2: map numId → abstractNumId, then flatten into (numId, ilvl) → is_bullet
-        let mut result = HashMap::new();
-        for node in doc.descendants() {
-            if node.has_tag_name((ns_w, "num")) {
-                let Some(num_id) = node
-                    .attribute((ns_w, "numId"))
-                    .and_then(|v| v.parse::<i64>().ok())
-                else {
-                    continue;
-                };
-                let Some(abstract_id) = node
+        for node in doc.descendants().filter(|n| is_w(n, "num")) {
+            let Some(num_id) = w_number(&node, "numId") else {
+                continue;
+            };
+            let Some(abstract_id) =
+                child_val(&node, "abstractNumId").and_then(|v| v.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let Some(levels) = abstract_defs.get(&abstract_id) else {
+                continue;
+            };
+            for (ilvl, format, start) in levels {
+                let restart = node
                     .children()
-                    .find(|n| n.has_tag_name((ns_w, "abstractNumId")))
-                    .and_then(|n| n.attribute((ns_w, "val")))
-                    .and_then(|v| v.parse::<i64>().ok())
-                else {
-                    continue;
-                };
-
-                if let Some(levels) = abstract_defs.get(&abstract_id) {
-                    for &(ilvl, is_bullet) in levels {
-                        result.insert((num_id, ilvl), is_bullet);
-                    }
-                }
+                    .find(|n| is_w(n, "lvlOverride") && w_number(n, "ilvl") == Some(*ilvl))
+                    .and_then(|n| child_val(&n, "startOverride"))
+                    .and_then(|v| v.parse().ok());
+                result.insert(
+                    (num_id, *ilvl),
+                    ListLevel {
+                        format: format.clone(),
+                        start: *start,
+                        abstract_id,
+                        restart,
+                    },
+                );
             }
         }
 
         result
     }
 
-    fn parse_relationships(&self) -> anyhow::Result<HashMap<String, Relationship>> {
-        let file_name = self.document_path.rsplit('/').next().unwrap_or_default();
+    /// Parse `styles.xml`. A style takes values from the style it is based on.
+    fn parse_styles(&self) -> HashMap<String, Style> {
+        let mut result = HashMap::new();
+        let Ok(xml) = self.read_xml(&self.sibling("styles.xml")) else {
+            return result;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            return result;
+        };
+
+        let nodes: HashMap<&str, roxmltree::Node> = doc
+            .descendants()
+            .filter(|n| is_w(n, "style"))
+            .filter_map(|n| Some((n.attribute((NS_W, "styleId"))?, n)))
+            .collect();
+
+        for (&id, &node) in &nodes {
+            let mut style = Style::default();
+            let mut current = Some(node);
+            // The limit stops a loop of styles that are based on each other.
+            for _ in 0..20 {
+                let Some(node) = current else { break };
+                let p_pr = node.children().find(|n| is_w(n, "pPr"));
+                if style.heading.is_none() {
+                    style.heading = p_pr
+                        .and_then(|pr| child_val(&pr, "outlineLvl"))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|level| *level < 9)
+                        .map(|level| level + 1)
+                        .or_else(|| {
+                            child_val(&node, "name")?
+                                .to_lowercase()
+                                .strip_prefix("heading ")?
+                                .parse()
+                                .ok()
+                        });
+                }
+                if style.numbering.is_none() {
+                    style.numbering = p_pr
+                        .and_then(|pr| pr.children().find(|n| is_w(n, "numPr")))
+                        .and_then(|num| {
+                            Some((
+                                child_val(&num, "numId")?.parse().ok()?,
+                                child_val(&num, "ilvl")
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0),
+                            ))
+                        });
+                }
+                current = child_val(&node, "basedOn").and_then(|base| nodes.get(base).copied());
+            }
+            result.insert(id.to_string(), style);
+        }
+
+        result
+    }
+
+    /// Read the relationships of one part, such as the document or footnotes.
+    pub fn relationships_of(&self, part: &str) -> anyhow::Result<HashMap<String, Relationship>> {
+        let file_name = part.rsplit('/').next().unwrap_or_default();
         let rels_path = self.sibling(&format!("_rels/{file_name}.rels"));
         let mut rels_map = HashMap::new();
 
@@ -285,6 +355,7 @@ impl DocxArchive {
                     id.to_string(),
                     Relationship {
                         target: target.to_string(),
+                        external: node.attribute("TargetMode") == Some("External"),
                     },
                 );
             }
@@ -292,6 +363,28 @@ impl DocxArchive {
 
         Ok(rels_map)
     }
+
+    /// The names of all entries in the archive
+    pub fn file_names(&self) -> &[String] {
+        &self.file_list
+    }
+}
+
+const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+fn is_w(node: &roxmltree::Node, name: &str) -> bool {
+    node.has_tag_name((NS_W, name))
+}
+
+fn w_number(node: &roxmltree::Node, attribute: &str) -> Option<i64> {
+    node.attribute((NS_W, attribute))?.parse().ok()
+}
+
+/// The `w:val` of the first child element with this name
+fn child_val<'a>(node: &roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.children()
+        .find(|n| is_w(n, name))?
+        .attribute((NS_W, "val"))
 }
 
 #[cfg(test)]
@@ -301,7 +394,10 @@ mod tests {
     #[test]
     fn entry_over_the_limit_is_an_error() {
         assert!(read_limited(&[0u8; 11][..], 10, "x").is_err());
-        assert_eq!(read_limited(&[0u8; 10][..], 10, "x").map(|b| b.len()).ok(), Some(10));
+        assert_eq!(
+            read_limited(&[0u8; 10][..], 10, "x").map(|b| b.len()).ok(),
+            Some(10)
+        );
     }
 
     #[test]
