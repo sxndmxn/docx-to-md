@@ -6,8 +6,21 @@ use std::path::Path;
 use anyhow::Context;
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 
-use crate::docx::DocxArchive;
+use crate::docx::{DocxArchive, parse_xml, read_limited};
 use crate::markdown;
+
+/// All extracted images together. It stops a small file from filling the disk.
+const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The images that are already in the assets folder
+#[derive(Default)]
+pub struct Assets {
+    /// Maps an archive path to the file name that holds it
+    names: HashMap<String, String>,
+    bytes: u64,
+    /// Files from an earlier run that now hold other data
+    pub replaced: Vec<String>,
+}
 
 /// Extract an image from the archive and copy it to the assets directory.
 /// Returns the relative markdown path like `assets/image1.png`.
@@ -15,18 +28,56 @@ pub fn extract_image(
     docx: &DocxArchive,
     archive_path: &str,
     assets_dir: &Path,
+    assets: &mut Assets,
 ) -> anyhow::Result<String> {
+    if let Some(filename) = assets.names.get(archive_path) {
+        return Ok(format!("assets/{filename}"));
+    }
     let data = docx.read_file(archive_path)?;
-
-    let filename = Path::new(archive_path).file_name().map_or_else(
-        || "image.bin".to_string(),
-        |n| n.to_string_lossy().into_owned(),
+    assets.bytes += data.len() as u64;
+    anyhow::ensure!(
+        assets.bytes <= MAX_ASSET_BYTES,
+        "The images are too large (more than {MAX_ASSET_BYTES} bytes unpacked)"
     );
 
+    // Two images in different folders can have the same name. Keep both.
+    let base = short_name(&file_name_of(archive_path));
+    let mut filename = base.clone();
+    let mut number = 1;
+    while assets.names.values().any(|used| *used == filename) {
+        number += 1;
+        filename = format!("{number}-{base}");
+    }
+    assets
+        .names
+        .insert(archive_path.to_string(), filename.clone());
+
+    std::fs::create_dir_all(assets_dir)
+        .with_context(|| format!("Failed to create {}", assets_dir.display()))?;
     let dest = assets_dir.join(&filename);
-    std::fs::write(dest, &data)?;
+    if std::fs::read(&dest).is_ok_and(|old| old != data) {
+        assets.replaced.push(dest.display().to_string());
+    }
+    std::fs::write(&dest, &data).with_context(|| format!("Failed to write {}", dest.display()))?;
 
     Ok(format!("assets/{filename}"))
+}
+
+/// The last component of an archive path. It never contains a folder.
+fn file_name_of(archive_path: &str) -> String {
+    Path::new(archive_path).file_name().map_or_else(
+        || "image.bin".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// File systems limit a name to 255 bytes. Keep the end, with the extension.
+fn short_name(name: &str) -> String {
+    let mut start = name.len().saturating_sub(120);
+    while !name.is_char_boundary(start) {
+        start += 1;
+    }
+    name[start..].to_string()
 }
 
 /// Extract and convert an embedded spreadsheet to markdown.
@@ -78,7 +129,14 @@ pub fn extract_ole_object(docx: &DocxArchive, archive_path: &str) -> anyhow::Res
 pub fn extract_pdf(docx: &DocxArchive, archive_path: &str) -> anyhow::Result<String> {
     let data = docx.read_file(archive_path)?;
 
-    let text = pdf_extract::extract_text_from_mem(&data)
+    // The PDF library panics on some files.
+    // The silent hook keeps the raw panic message off the terminal.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data));
+    std::panic::set_hook(hook);
+    let text = result
+        .map_err(|_| anyhow::anyhow!("The PDF reader failed: {archive_path}"))?
         .with_context(|| format!("Failed to extract text from PDF: {archive_path}"))?;
 
     let trimmed = text.trim();
@@ -119,6 +177,7 @@ pub fn csv_to_markdown(text: &str) -> anyhow::Result<String> {
 
 /// Convert xlsx bytes to markdown.
 fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<String> {
+    check_spreadsheet(data, source_name)?;
     let cursor = Cursor::new(data);
     let mut workbook: Xlsx<_> = open_workbook_from_rs(cursor)
         .with_context(|| format!("Failed to open spreadsheet: {source_name}"))?;
@@ -131,7 +190,13 @@ fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<Str
     let hyperlinks = extract_xlsx_hyperlinks(data);
     let merged = extract_xlsx_merged_cells(data);
 
+    let sheet_files = sheet_files_by_name(data);
+
     for sheet_name in &sheet_names {
+        let (file_key, comment_key) = sheet_files
+            .get(sheet_name.as_str())
+            .cloned()
+            .unwrap_or_default();
         let Ok(range) = workbook.worksheet_range(sheet_name) else {
             continue;
         };
@@ -145,11 +210,15 @@ fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<Str
         }
 
         let mut rows: Vec<Vec<String>> = Vec::new();
-        let merged_for_sheet = merged.get(sheet_name.as_str());
+        let merged_for_sheet = merged.get(&file_key);
 
+        // The range starts at the first used cell, not always at A1.
+        let (top, left) = range.start().unwrap_or_default();
         for (row_idx, row) in range.rows().enumerate() {
+            let row_idx = row_idx + top as usize;
             let mut cells: Vec<String> = Vec::new();
             for (col_idx, cell) in row.iter().enumerate() {
+                let col_idx = col_idx + left as usize;
                 if is_merged_secondary(merged_for_sheet, row_idx, col_idx) {
                     cells.push(String::new());
                     continue;
@@ -158,7 +227,7 @@ fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<Str
                 let mut value = cell_to_string(cell);
 
                 if let Some(url) = hyperlinks
-                    .get(sheet_name.as_str())
+                    .get(&file_key)
                     .and_then(|m| m.get(&(row_idx, col_idx)))
                 {
                     if value.is_empty() {
@@ -169,7 +238,7 @@ fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<Str
                 }
 
                 if let Some(comment) = comments
-                    .get(sheet_name.as_str())
+                    .get(&comment_key)
                     .and_then(|m| m.get(&(row_idx, col_idx)))
                 {
                     if value.is_empty() {
@@ -204,6 +273,55 @@ fn spreadsheet_to_markdown(data: &[u8], source_name: &str) -> anyhow::Result<Str
     Ok(output)
 }
 
+/// The largest size of one unpacked entry of an embedded spreadsheet
+const MAX_SHEET_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The largest rectangle of cells that one sheet can cover
+const MAX_SHEET_CELLS: usize = 1_000_000;
+
+/// Refuse a spreadsheet that would use much more memory than its size.
+fn check_spreadsheet(data: &[u8], source_name: &str) -> anyhow::Result<()> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return Ok(()); // Not a ZIP file. The reader reports that.
+    };
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let name = entry.name().to_string();
+        let bytes = read_limited(entry, MAX_SHEET_ENTRY_BYTES, &name)?;
+        if !has_xml_ext(&name) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let Ok(doc) = parse_xml(&text) else {
+            // The spreadsheet reader accepts some damaged sheets. Their size is not known.
+            anyhow::ensure!(
+                !text.contains("sheetData"),
+                "A sheet is damaged: {source_name}"
+            );
+            continue;
+        };
+        // Other parts, such as calcChain.xml, list the cells of all sheets together.
+        if !doc
+            .descendants()
+            .any(|n| n.tag_name().name() == "sheetData")
+        {
+            continue;
+        }
+        let (mut rows, mut columns) = (0, 0);
+        for cell in doc.descendants().filter(|n| n.tag_name().name() == "c") {
+            if let Some((row, column)) = cell.attribute("r").and_then(parse_cell_ref) {
+                rows = rows.max(row + 1);
+                columns = columns.max(column + 1);
+            }
+        }
+        anyhow::ensure!(
+            rows.saturating_mul(columns) <= MAX_SHEET_CELLS,
+            "The spreadsheet covers too many cells: {source_name}"
+        );
+    }
+    Ok(())
+}
+
 fn cell_to_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
@@ -233,6 +351,46 @@ struct MergeRange {
     end_col: usize,
 }
 
+/// Maps a sheet name to its (sheet file key, comment file key).
+fn sheet_files_by_name(data: &[u8]) -> HashMap<String, (String, String)> {
+    let mut result = HashMap::new();
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return result;
+    };
+    let workbook_rels = parse_rels_file(&mut archive, "xl/_rels/workbook.xml.rels");
+    let Ok(xml) = read_zip_string(&mut archive, "xl/workbook.xml") else {
+        return result;
+    };
+    let Ok(doc) = parse_xml(&xml) else {
+        return result;
+    };
+    for sheet in doc.descendants().filter(|n| n.tag_name().name() == "sheet") {
+        let id = sheet
+            .attributes()
+            .find(|a| a.name() == "id" && a.namespace().is_some())
+            .map(|a| a.value());
+        let (Some(name), Some(target)) = (
+            sheet.attribute("name"),
+            id.and_then(|id| workbook_rels.get(id)),
+        ) else {
+            continue;
+        };
+        let file = target.rsplit('/').next().unwrap_or(target);
+        let rels = parse_rels_file(&mut archive, &format!("xl/worksheets/_rels/{file}.rels"));
+        let comments = rels
+            .values()
+            .filter_map(|t| t.rsplit('/').next())
+            // The name is comments1.xml or comment1.xml. A web link can end in "comments".
+            .find(|f| f.starts_with("comment") && has_xml_ext(f))
+            .map_or_else(String::new, |f| f.trim_end_matches(".xml").to_string());
+        result.insert(
+            name.to_string(),
+            (file.trim_end_matches(".xml").to_string(), comments),
+        );
+    }
+    result
+}
+
 /// Try to extract comments from xlsx internal XML.
 /// On any failure, returns an empty map (comments are best-effort).
 fn extract_xlsx_comments(data: &[u8]) -> HashMap<String, HashMap<(usize, usize), String>> {
@@ -259,12 +417,15 @@ fn extract_xlsx_comments(data: &[u8]) -> HashMap<String, HashMap<(usize, usize),
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
+        // Some programs keep the file in xl/comments/. Use the file name only.
         let sheet_key = comment_file
-            .trim_start_matches("xl/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(comment_file)
             .trim_end_matches(".xml")
             .to_string();
 
@@ -319,7 +480,7 @@ fn extract_xlsx_hyperlinks(data: &[u8]) -> HashMap<String, HashMap<(usize, usize
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
@@ -387,7 +548,7 @@ fn extract_xlsx_merged_cells(data: &[u8]) -> HashMap<String, Vec<MergeRange>> {
             continue;
         };
 
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        let Ok(doc) = parse_xml(&xml) else {
             continue;
         };
 
@@ -435,7 +596,7 @@ fn parse_rels_file(
         return map;
     };
 
-    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+    let Ok(doc) = parse_xml(&xml) else {
         return map;
     };
 

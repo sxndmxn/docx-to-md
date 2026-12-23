@@ -14,6 +14,7 @@ mod xml_parser;
 
 use std::path::PathBuf;
 
+use anyhow::Context;
 use clap::Parser;
 
 #[derive(Parser)]
@@ -34,18 +35,28 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("Input file does not exist: {}", cli.input.display());
     }
 
+    if cli.input.is_dir() {
+        anyhow::bail!("Input is a folder, not a file: {}", cli.input.display());
+    }
+
+    // Create nothing on disk before the input opens without errors.
     let assets_dir = cli.output.join("assets");
-    std::fs::create_dir_all(&assets_dir)?;
-
     let docx = docx::DocxArchive::open(&cli.input)?;
-    let md = xml_parser::convert_document(&docx, &assets_dir)?;
+    let (md, warnings) = xml_parser::convert_document(&docx, &assets_dir)?;
 
-    std::fs::write(cli.output.join("document.md"), md)?;
+    let target = cli.output.join("document.md");
+    let replaced = target.exists();
+    std::fs::create_dir_all(&cli.output)
+        .with_context(|| format!("Failed to create output folder {}", cli.output.display()))?;
+    std::fs::write(&target, md).with_context(|| format!("Failed to write {}", target.display()))?;
 
-    eprintln!(
-        "Done. Output written to {}",
-        cli.output.join("document.md").display()
-    );
+    for warning in &warnings {
+        eprintln!("Warning: {warning}");
+    }
+    if replaced {
+        eprintln!("Replaced an existing file: {}", target.display());
+    }
+    eprintln!("Done. Output written to {}", target.display());
 
     Ok(())
 }
