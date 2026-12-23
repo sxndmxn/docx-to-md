@@ -250,3 +250,175 @@ fn an_image_used_twice_is_written_once() {
     );
     assert_eq!(md, "![image](assets/a.png)\n\n![image](assets/a.png)\n");
 }
+
+#[test]
+fn nested_text_boxes_appear_once() {
+    let mut inner = plain("X");
+    for _ in 0..30 {
+        inner = para(&format!(
+            "<w:r><w:pict><w:txbxContent>{inner}</w:txbxContent></w:pict></w:r>"
+        ));
+    }
+    let (md, _) = convert("nested_boxes", &inner, &[]);
+    assert_eq!(md, "X\n");
+}
+
+#[test]
+fn ruby_text_and_strict_equations_are_kept() {
+    let ruby = para(&format!(
+        "<w:r><w:ruby><w:rt>{}</w:rt><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>",
+        run("kana", ""),
+        run("base", "")
+    ));
+    let math = r#"<w:p><n:oMath xmlns:n="http://purl.oclc.org/ooxml/officeDocument/math"><n:r><n:t>E=mc2</n:t></n:r></n:oMath></w:p>"#;
+    let (md, _) = convert("ruby", &(ruby + math), &[]);
+    assert_eq!(md, "base (kana)\n\nE=mc2\n");
+}
+
+#[test]
+fn empty_and_image_only_items_keep_the_count() {
+    let numbering = format!(
+        r#"<w:numbering {NS}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+    );
+    let rels = r#"<Relationships><Relationship Id="i" Target="media/a.png"/></Relationships>"#;
+    let picture = item("", 1, 0).replace(
+        "</w:p>",
+        r#"<w:r><w:pict><v:imagedata xmlns:v="urn:schemas-microsoft-com:vml" r:id="i"/></w:pict></w:r></w:p>"#,
+    );
+    let body = [item("one", 1, 0), picture, item("three", 1, 0)].concat();
+    let (md, _) = convert(
+        "image_item",
+        &body,
+        &[
+            ("word/numbering.xml", numbering),
+            ("word/_rels/document.xml.rels", rels.to_string()),
+            ("word/media/a.png", "bytes".to_string()),
+        ],
+    );
+    assert_eq!(md, "1. one\n2. ![image](assets/a.png)\n3. three\n");
+}
+
+#[test]
+fn text_that_looks_like_markdown_stays_text() {
+    let body = [
+        plain("[x]: y"),
+        plain("~~~"),
+        plain("&amp;copy;"),
+        para("<w:r><w:t>1.</w:t><w:tab/><w:t>first</w:t></w:r>"),
+        para(&[run("Note:", "<w:b/>"), run("text", "")].concat()),
+    ]
+    .concat();
+    let (md, _) = convert("lookalikes", &body, &[]);
+    assert_eq!(
+        md,
+        "[x\\]: y\n\n\\~~~\n\n\\&copy;\n\n1\\.\tfirst\n\n<strong>Note:</strong>text\n"
+    );
+}
+
+fn zipped(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Convert a document that embeds one file as an OLE object.
+fn convert_embedded(name: &str, file: &str, data: &[u8]) -> (String, String) {
+    let rels = format!(
+        r#"<Relationships><Relationship Id="o" Target="embeddings/{file}"/></Relationships>"#
+    );
+    let body =
+        para(&(run("before", "") + r#"<w:r><w:object><OLEObject r:id="o"/></w:object></w:r>"#));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("in.docx")).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    let document = format!("<w:document {NS}><w:body>{body}</w:body></w:document>");
+    for (part, bytes) in [
+        ("word/document.xml".to_string(), document.as_bytes()),
+        ("word/_rels/document.xml.rels".to_string(), rels.as_bytes()),
+        (format!("word/embeddings/{file}"), data),
+    ] {
+        zip.start_file(part, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_docx-to-md"))
+        .arg(dir.join("in.docx"))
+        .arg("-o")
+        .arg(dir.join("out"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(result.status.success(), "{stderr}");
+    (
+        std::fs::read_to_string(dir.join("out/document.md")).unwrap(),
+        stderr,
+    )
+}
+
+fn workbook(cells: &str) -> Vec<u8> {
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let sheet = format!(
+        r#"<worksheet xmlns="{main}" xmlns:r="{r}"><sheetData>{cells}</sheetData><hyperlinks><hyperlink ref="B2" r:id="l"/></hyperlinks></worksheet>"#
+    );
+    let book = format!(
+        r#"<workbook xmlns="{main}" xmlns:r="{r}"><sheets><sheet name="Budget" sheetId="1" r:id="s"/></sheets></workbook>"#
+    );
+    zipped(&[
+        ("xl/workbook.xml", &book),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships><Relationship Id="s" Type="http://x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", &sheet),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            r#"<Relationships><Relationship Id="l" Target="https://x.test"/><Relationship Id="c" Target="../comments1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/comments1.xml",
+            r#"<comments><commentList><comment ref="B2"><text><t>why</t></text></comment></commentList></comments>"#,
+        ),
+    ])
+}
+
+fn text_cell(at: &str, text: &str) -> String {
+    format!(r#"<c r="{at}" t="inlineStr"><is><t>{text}</t></is></c>"#)
+}
+
+#[test]
+fn embedded_sheet_keeps_its_links_and_comments() {
+    let cells = format!(
+        r#"<row r="2">{}{}</row><row r="3">{}{}</row>"#,
+        text_cell("B2", "site"),
+        text_cell("C2", "b"),
+        text_cell("B3", "c"),
+        text_cell("C3", "d")
+    );
+    let (md, _) = convert_embedded("sheet_links", "a.xlsx", &workbook(&cells));
+    assert!(md.contains("[site](https://x.test) *(Note: why)*"), "{md}");
+}
+
+#[test]
+fn huge_sheet_and_bad_pdf_are_skipped_with_a_warning() {
+    let cells = format!(
+        r#"<row r="1">{}</row><row r="1048576">{}</row>"#,
+        text_cell("A1", "a"),
+        text_cell("XFD1048576", "z")
+    );
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+    for (name, file, data) in [
+        ("huge_sheet", "a.xlsx", workbook(&cells)),
+        ("bad_pdf", "a.pdf", pdf.to_vec()),
+    ] {
+        let (md, stderr) = convert_embedded(name, file, &data);
+        assert_eq!(md, "before\n", "{name}");
+        assert!(stderr.contains("not converted"), "{name}: {stderr}");
+    }
+}

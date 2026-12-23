@@ -49,6 +49,11 @@ pub fn convert_document(
     ctx.footnotes(&mut blocks)?;
     ctx.report_parts_left_out();
 
+    for path in std::mem::take(&mut ctx.assets.replaced) {
+        ctx.warnings
+            .insert(format!("replaced an existing file: {path}"));
+    }
+
     let output = render_blocks(&blocks);
     if output.trim().is_empty() {
         ctx.warnings
@@ -141,7 +146,7 @@ impl ConversionContext<'_> {
         let mut parts = Vec::new();
         let mut text_boxes = Vec::new();
         self.inline(node, &mut parts, &mut text_boxes)?;
-        let images = self.embeds(node)?;
+        let mut images = self.embeds(node)?;
 
         let code_style = style_id.is_some_and(|s| {
             let s = s.to_lowercase();
@@ -169,9 +174,19 @@ impl ConversionContext<'_> {
             out.push(Block::Code(code));
         } else {
             let text = render_parts(&merge_adjacent_runs(parts));
-            let text = text.trim_matches(['\n', ' ']);
+            let mut text = text.trim_matches(['\n', ' ']).to_string();
+            let is_item =
+                p_pr.is_some_and(|pr| pr.children().any(|n| n.has_tag_name((NS_W, "numPr"))));
+            // A list item that holds only an image keeps its number.
+            if text.is_empty() && is_item && !images.is_empty() {
+                text = images.join(" ");
+                images.clear();
+            }
             if !text.is_empty() {
-                out.push(self.text_block(p_pr.as_ref(), style_id, heading, text));
+                out.push(self.text_block(p_pr.as_ref(), style_id, heading, &text));
+            } else if is_item {
+                // Word numbers an empty item too. Count it.
+                self.list_marker(p_pr.as_ref(), style_id);
             }
         }
 
@@ -348,6 +363,21 @@ impl ConversionContext<'_> {
                 text.push('\t');
             } else if child.has_tag_name((NS_W, "br")) || child.has_tag_name((NS_W, "cr")) {
                 text.push('\n');
+            } else if child.has_tag_name((NS_W, "ruby")) {
+                let part = |name| {
+                    child
+                        .children()
+                        .filter(|n| n.has_tag_name((NS_W, name)))
+                        .flat_map(|n| n.descendants())
+                        .filter(|n| n.has_tag_name((NS_W, "t")))
+                        .filter_map(|n| n.text())
+                        .collect::<String>()
+                };
+                text.push_str(&part("rubyBase"));
+                let reading = part("rt");
+                if !reading.is_empty() {
+                    let _ = write!(text, " ({reading})");
+                }
             } else if child.has_tag_name((NS_W, "noBreakHyphen")) {
                 text.push('-');
             } else if child.has_tag_name((NS_W, "sym")) {
@@ -371,8 +401,11 @@ impl ConversionContext<'_> {
                 || child.has_tag_name((NS_W, "pict"))
                 || child.has_tag_name((NS_W, "object"))
             {
+                // A box inside a box is converted together with the outer box.
                 text_boxes.extend(
-                    visible_descendants(child).filter(|n| n.has_tag_name((NS_W, "txbxContent"))),
+                    visible_descendants(child).filter(|n| {
+                        n.has_tag_name((NS_W, "txbxContent")) && !in_text_box(n, child)
+                    }),
                 );
             }
         }
@@ -483,9 +516,7 @@ impl ConversionContext<'_> {
         let mut content = Vec::new();
 
         for desc in visible_descendants(*node) {
-            if has_ancestor_tag(&desc, NS_W, "txbxContent")
-                && !has_ancestor_tag(node, NS_W, "txbxContent")
-            {
+            if in_text_box(&desc, *node) {
                 continue;
             }
             if desc.has_tag_name((NS_WP, "inline")) || desc.has_tag_name((NS_WP, "anchor")) {
@@ -519,7 +550,9 @@ impl ConversionContext<'_> {
             .find(|n| n.has_tag_name((NS_WP, "docPr")))
             .and_then(|n| n.attribute("descr"))
             .unwrap_or("image");
-        for blip in visible_descendants(*node).filter(|n| n.has_tag_name((NS_A, "blip"))) {
+        for blip in visible_descendants(*node)
+            .filter(|n| n.has_tag_name((NS_A, "blip")) && !in_text_box(n, *node))
+        {
             if let Some(rid) = blip
                 .attribute((NS_R, "embed"))
                 .or_else(|| blip.attribute((NS_R, "link")))
@@ -740,6 +773,14 @@ fn visible_descendants<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<
     })
 }
 
+/// Is there a text box between `node` and its ancestor `top`?
+fn in_text_box(node: &Node, top: Node) -> bool {
+    node.ancestors()
+        .skip(1)
+        .take_while(|a| *a != top)
+        .any(|a| a.has_tag_name((NS_W, "txbxContent")))
+}
+
 /// Content that a tracked change removed
 fn is_removed(node: &Node) -> bool {
     node.has_tag_name((NS_W, "del")) || node.has_tag_name((NS_W, "moveFrom"))
@@ -845,15 +886,28 @@ fn merge_adjacent_runs(parts: Vec<ParagraphPart>) -> Vec<ParagraphPart> {
 fn render_parts(parts: &[ParagraphPart]) -> String {
     parts
         .iter()
-        .map(|p| match p {
-            ParagraphPart::Run { text, format } => apply_format(text, *format),
+        .enumerate()
+        .map(|(i, p)| match p {
+            ParagraphPart::Run { text, format } => {
+                let before = i
+                    .checked_sub(1)
+                    .and_then(|j| part_text(&parts[j]).chars().last());
+                let after = parts.get(i + 1).and_then(|n| part_text(n).chars().next());
+                apply_format(text, *format, before, after)
+            }
             ParagraphPart::Preformatted(s) => s.clone(),
         })
         .collect()
 }
 
+fn part_text(part: &ParagraphPart) -> &str {
+    match part {
+        ParagraphPart::Run { text, .. } | ParagraphPart::Preformatted(text) => text,
+    }
+}
+
 /// Apply markdown formatting markers around text.
-fn apply_format(text: &str, fmt: RunFormat) -> String {
+fn apply_format(text: &str, fmt: RunFormat, before: Option<char>, after: Option<char>) -> String {
     // Markdown markers do not work next to a space, so spaces stay outside.
     let core = text.trim();
     if core.is_empty() {
@@ -873,7 +927,17 @@ fn apply_format(text: &str, fmt: RunFormat) -> String {
         (false, true) => "*",
         (false, false) => "",
     };
-    result = format!("{stars}{result}{stars}");
+    // Stars do not work between punctuation and a letter, as in "**Note:**text".
+    let punctuation = |c: Option<char>| c.is_some_and(|c| c.is_ascii_punctuation());
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let blocked = (lead.is_empty() && letter(before) && punctuation(core.chars().next()))
+        || (trail.is_empty() && letter(after) && punctuation(core.chars().last()));
+    result = match (blocked, fmt.bold, fmt.italic) {
+        (true, true, true) => format!("<strong><em>{result}</em></strong>"),
+        (true, true, false) => format!("<strong>{result}</strong>"),
+        (true, false, true) => format!("<em>{result}</em>"),
+        _ => format!("{stars}{result}{stars}"),
+    };
     if fmt.underline {
         result = format!("<u>{result}</u>");
     }
@@ -898,7 +962,9 @@ fn escape_text(text: &str) -> String {
                     && next.is_some_and(char::is_alphanumeric))
             }
             '<' => next.is_some_and(|n| n.is_ascii_alphabetic() || "/!?".contains(n)),
-            ']' => matches!(next, Some('(' | '[')),
+            ']' => matches!(next, Some('(' | '[' | ':')),
+            // Text such as "&copy;" must not turn into a symbol.
+            '&' => next.is_some_and(|n| n.is_ascii_alphanumeric() || n == '#'),
             _ => false,
         };
         if escape {
@@ -915,13 +981,16 @@ fn escape_line_start(line: &str) -> String {
     let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if digits > 0 {
         let rest = &line[digits..];
-        if rest.starts_with(". ") || rest.starts_with(") ") {
+        if rest.starts_with(['.', ')']) && rest[1..].starts_with([' ', '\t']) {
             return format!("{}\\{rest}", &line[..digits]);
         }
     }
     let marker = line.starts_with(['#', '>'])
         || line.starts_with("- ")
+        || line.starts_with("-\t")
         || line.starts_with("+ ")
+        || line.starts_with("+\t")
+        || line.starts_with("~~~")
         || (line.len() >= 3 && line.chars().all(|c| c == '-' || c == '='));
     if marker {
         format!("\\{line}")

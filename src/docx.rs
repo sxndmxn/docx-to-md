@@ -17,7 +17,11 @@ const MAX_NODES: u32 = 10_000_000;
 const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// Strict Open XML namespaces and their usual (transitional) equivalents.
-const STRICT_NAMESPACES: [(&str, &str); 4] = [
+const STRICT_NAMESPACES: [(&str, &str); 5] = [
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/math",
+        "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    ),
     (
         "http://purl.oclc.org/ooxml/wordprocessingml/main",
         "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -77,7 +81,7 @@ pub struct DocxArchive {
 }
 
 /// Read all of `reader`, but fail if it holds more than `max` bytes.
-fn read_limited(reader: impl Read, max: u64, name: &str) -> anyhow::Result<Vec<u8>> {
+pub fn read_limited(reader: impl Read, max: u64, name: &str) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     reader.take(max + 1).read_to_end(&mut buf)?;
     anyhow::ensure!(
