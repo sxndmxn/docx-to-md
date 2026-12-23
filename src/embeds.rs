@@ -291,10 +291,13 @@ fn check_spreadsheet(data: &[u8], source_name: &str) -> anyhow::Result<()> {
         if !has_xml_ext(&name) {
             continue;
         }
-        let Ok(xml) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let Ok(doc) = parse_xml(xml) else {
+        let text = String::from_utf8_lossy(&bytes);
+        let Ok(doc) = parse_xml(&text) else {
+            // The spreadsheet reader accepts some damaged sheets. Their size is not known.
+            anyhow::ensure!(
+                !text.contains("sheetData"),
+                "A sheet is damaged: {source_name}"
+            );
             continue;
         };
         // Other parts, such as calcChain.xml, list the cells of all sheets together.

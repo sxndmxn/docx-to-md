@@ -446,8 +446,15 @@ fn huge_sheet_and_bad_pdf_are_skipped_with_a_warning() {
     );
     let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
     let large = " ".repeat(33 * 1024 * 1024);
+    // The undeclared prefix stops the strict XML reader, but not the spreadsheet reader.
+    let damaged = format!(
+        r#"<row r="1">{}</row><row r="1000001">{}</row><x:y/>"#,
+        text_cell("A1", "a"),
+        text_cell("B1000001", "z")
+    );
     for (name, file, data) in [
         ("huge_sheet", "a.xlsx", workbook(&cells)),
+        ("damaged_sheet", "a.xlsx", workbook(&damaged)),
         (
             "large_entry",
             "a.xlsx",
