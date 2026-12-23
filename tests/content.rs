@@ -201,7 +201,7 @@ fn adjacent_code_paragraphs_share_one_fence() {
 fn links_with_spaces_and_missing_images() {
     let rels = r#"<Relationships><Relationship Id="h" Target="https://x.test/a (b)" TargetMode="External"/><Relationship Id="i" Target="media/none.png"/></Relationships>"#;
     let body = para(
-        r#"<w:hyperlink r:id="h"><w:r><w:t>link</w:t></w:r></w:hyperlink><w:r><w:pict><v:imagedata xmlns:v="urn:schemas-microsoft-com:vml" r:id="i"/></w:pict></w:r>"#,
+        r#"<w:hyperlink r:id="h"><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>link</w:t></w:r></w:hyperlink><w:r><w:pict><v:imagedata xmlns:v="urn:schemas-microsoft-com:vml" r:id="i"/></w:pict></w:r>"#,
     );
     let (md, stderr) = convert(
         "links",

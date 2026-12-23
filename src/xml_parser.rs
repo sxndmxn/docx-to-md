@@ -63,18 +63,55 @@ pub fn convert_document(
 
 /// Parse XML after a check of its depth.
 fn parse(xml: &str) -> anyhow::Result<Document<'_>> {
-    let mut depth = 0usize;
-    for tag in xml.split('<').skip(1) {
-        if tag.starts_with('/') {
-            depth = depth.saturating_sub(1);
-        } else if !tag.starts_with(['?', '!'])
-            && tag.split_once('>').is_some_and(|(t, _)| !t.ends_with('/'))
-        {
-            depth += 1;
-            anyhow::ensure!(depth <= MAX_DEPTH, "The XML is nested too deeply");
-        }
-    }
+    anyhow::ensure!(depth_is_safe(xml), "The XML is nested too deeply");
     Ok(Document::parse(xml)?)
+}
+
+/// Count open elements. Comments, CDATA and quoted values can hold `<`, `>` and `/`.
+fn depth_is_safe(xml: &str) -> bool {
+    let mut depth = 0usize;
+    let mut rest = xml;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let skip_to = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")]
+            .iter()
+            .find(|(open, _)| rest.starts_with(open));
+        if let Some((open, close)) = skip_to {
+            let Some(end) = rest[open.len()..].find(close) else {
+                break;
+            };
+            rest = &rest[open.len() + end + close.len()..];
+            continue;
+        }
+
+        let mut quote = None;
+        let mut previous = '<';
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices().skip(1) {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == '>' {
+                end = i + 1;
+                break;
+            }
+            previous = c;
+        }
+
+        if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !rest.starts_with("<!") && previous != '/' {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return false;
+            }
+        }
+        rest = &rest[end..];
+    }
+    true
 }
 
 struct ConversionContext<'a> {
@@ -317,6 +354,11 @@ impl ConversionContext<'_> {
             } else if child.has_tag_name((NS_W, "hyperlink")) {
                 let mut inner = Vec::new();
                 self.inline(&child, &mut inner, text_boxes)?;
+                for part in &mut inner {
+                    if let ParagraphPart::Run { format, .. } = part {
+                        format.underline = false;
+                    }
+                }
                 let text = render_parts(&merge_adjacent_runs(inner));
                 if !text.is_empty() {
                     parts.push(ParagraphPart::Preformatted(self.link(&child, &text)));
@@ -1065,4 +1107,18 @@ fn has_ancestor_tag(node: &Node, ns: &str, tag: &str) -> bool {
     node.ancestors()
         .skip(1)
         .any(|parent| parent.has_tag_name((ns, tag)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DEPTH, depth_is_safe};
+
+    #[test]
+    fn hidden_end_tags_do_not_hide_the_depth() {
+        for decoy in ["<!--</z>-->", "<![CDATA[</z>]]>", "<b c=\"/>\"/>"] {
+            let deep = format!("<a>{decoy}").repeat(MAX_DEPTH + 1);
+            assert!(!depth_is_safe(&deep), "{decoy}");
+        }
+        assert!(depth_is_safe(&"<a x='/>'></a><b/>".repeat(MAX_DEPTH * 2)));
+    }
 }
