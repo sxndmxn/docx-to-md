@@ -178,7 +178,9 @@ impl ConversionContext<'_> {
             let is_item =
                 p_pr.is_some_and(|pr| pr.children().any(|n| n.has_tag_name((NS_W, "numPr"))));
             // A list item that holds only an image keeps its number.
-            if text.is_empty() && is_item && !images.is_empty() {
+            // An embedded table or file does not fit on the line of an item.
+            let only_images = !images.is_empty() && images.iter().all(|i| i.starts_with("!["));
+            if text.is_empty() && is_item && only_images {
                 text = images.join(" ");
                 images.clear();
             }
@@ -674,7 +676,11 @@ impl ConversionContext<'_> {
                     .insert(format!("{kind} text is not converted: {part} is damaged"));
                 continue;
             };
-            self.rels = self.docx.relationships_of(&part)?;
+            self.rels = self.docx.relationships_of(&part).unwrap_or_else(|_| {
+                self.warnings
+                    .insert(format!("the links and images of {part} are damaged"));
+                HashMap::new()
+            });
             let mut done = HashSet::new();
             for id in ids {
                 if !done.insert(id) {

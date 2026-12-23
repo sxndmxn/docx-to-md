@@ -327,11 +327,14 @@ fn zipped(entries: &[(&str, &str)]) -> Vec<u8> {
 
 /// Convert a document that embeds one file as an OLE object.
 fn convert_embedded(name: &str, file: &str, data: &[u8]) -> (String, String) {
+    let object = r#"<w:r><w:object><OLEObject r:id="o"/></w:object></w:r>"#;
+    convert_embedded_in(name, file, data, &para(&(run("before", "") + object)))
+}
+
+fn convert_embedded_in(name: &str, file: &str, data: &[u8], body: &str) -> (String, String) {
     let rels = format!(
         r#"<Relationships><Relationship Id="o" Target="embeddings/{file}"/></Relationships>"#
     );
-    let body =
-        para(&(run("before", "") + r#"<w:r><w:object><OLEObject r:id="o"/></w:object></w:r>"#));
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -362,6 +365,10 @@ fn convert_embedded(name: &str, file: &str, data: &[u8]) -> (String, String) {
 }
 
 fn workbook(cells: &str) -> Vec<u8> {
+    workbook_with(cells, "comments1.xml", "<calcChain/>")
+}
+
+fn workbook_with(cells: &str, comments: &str, calc_chain: &str) -> Vec<u8> {
     let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let sheet = format!(
@@ -370,6 +377,9 @@ fn workbook(cells: &str) -> Vec<u8> {
     let book = format!(
         r#"<workbook xmlns="{main}" xmlns:r="{r}"><sheets><sheet name="Budget" sheetId="1" r:id="s"/></sheets></workbook>"#
     );
+    let sheet_rels = format!(
+        r#"<Relationships><Relationship Id="l" Target="https://x.test/comments"/><Relationship Id="c" Target="../{comments}"/></Relationships>"#
+    );
     zipped(&[
         ("xl/workbook.xml", &book),
         (
@@ -377,14 +387,12 @@ fn workbook(cells: &str) -> Vec<u8> {
             r#"<Relationships><Relationship Id="s" Type="http://x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
         ("xl/worksheets/sheet1.xml", &sheet),
+        ("xl/worksheets/_rels/sheet1.xml.rels", &sheet_rels),
         (
-            "xl/worksheets/_rels/sheet1.xml.rels",
-            r#"<Relationships><Relationship Id="l" Target="https://x.test"/><Relationship Id="c" Target="../comments1.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/comments1.xml",
+            &format!("xl/{comments}"),
             r#"<comments><commentList><comment ref="B2"><text><t>why</t></text></comment></commentList></comments>"#,
         ),
+        ("xl/calcChain.xml", calc_chain),
     ])
 }
 
@@ -401,8 +409,32 @@ fn embedded_sheet_keeps_its_links_and_comments() {
         text_cell("B3", "c"),
         text_cell("C3", "d")
     );
-    let (md, _) = convert_embedded("sheet_links", "a.xlsx", &workbook(&cells));
-    assert!(md.contains("[site](https://x.test) *(Note: why)*"), "{md}");
+    // The formula list covers all sheets, so its rectangle is not the size of a sheet.
+    let calc_chain = r#"<calcChain><c r="A1048576"/><c r="XFD1"/></calcChain>"#;
+    for comments in ["comments1.xml", "comments/comment1.xml"] {
+        let data = workbook_with(&cells, comments, calc_chain);
+        let (md, stderr) = convert_embedded("sheet_links", "a.xlsx", &data);
+        assert!(
+            md.contains("[site](https://x.test/comments) *(Note: why)*"),
+            "{comments}: {md}{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_sheet_in_a_list_item_stays_a_table() {
+    let cells = format!(
+        r#"<row r="2">{}{}</row><row r="3">{}{}</row>"#,
+        text_cell("B2", "a"),
+        text_cell("C2", "b"),
+        text_cell("B3", "c"),
+        text_cell("C3", "d")
+    );
+    let object = r#"<w:r><w:object><OLEObject r:id="o"/></w:object></w:r>"#;
+    let body = item("", 1, 0).replace("</w:p>", &format!("{object}</w:p>"));
+    let (md, _) = convert_embedded_in("sheet_item", "a.xlsx", &workbook(&cells), &body);
+    assert!(md.starts_with('|'), "{md}");
+    assert!(!md.contains("|\\\n"), "{md}");
 }
 
 #[test]
@@ -439,4 +471,23 @@ fn damaged_footnotes_give_a_warning_not_a_failure() {
     );
     assert_eq!(md, "text[^2]\n");
     assert!(stderr.contains("is damaged"), "{stderr}");
+}
+
+#[test]
+fn damaged_footnote_links_give_a_warning_not_a_failure() {
+    let body = para(&(run("text", "") + r#"<w:r><w:footnoteReference w:id="2"/></w:r>"#));
+    let notes = format!(
+        r#"<w:footnotes {NS}><w:footnote w:id="2">{}</w:footnote></w:footnotes>"#,
+        plain("NOTE")
+    );
+    let (md, stderr) = convert(
+        "bad_note_links",
+        &body,
+        &[
+            ("word/footnotes.xml", notes),
+            ("word/_rels/footnotes.xml.rels", "<broken".to_string()),
+        ],
+    );
+    assert_eq!(md, "text[^2]\n\n[^2]: NOTE\n");
+    assert!(stderr.contains("are damaged"), "{stderr}");
 }

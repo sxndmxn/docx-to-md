@@ -297,6 +297,13 @@ fn check_spreadsheet(data: &[u8], source_name: &str) -> anyhow::Result<()> {
         let Ok(doc) = parse_xml(xml) else {
             continue;
         };
+        // Other parts, such as calcChain.xml, list the cells of all sheets together.
+        if !doc
+            .descendants()
+            .any(|n| n.tag_name().name() == "sheetData")
+        {
+            continue;
+        }
         let (mut rows, mut columns) = (0, 0);
         for cell in doc.descendants().filter(|n| n.tag_name().name() == "c") {
             if let Some((row, column)) = cell.attribute("r").and_then(parse_cell_ref) {
@@ -370,7 +377,8 @@ fn sheet_files_by_name(data: &[u8]) -> HashMap<String, (String, String)> {
         let comments = rels
             .values()
             .filter_map(|t| t.rsplit('/').next())
-            .find(|f| f.starts_with("comments"))
+            // The name is comments1.xml or comment1.xml. A web link can end in "comments".
+            .find(|f| f.starts_with("comment") && has_xml_ext(f))
             .map_or_else(String::new, |f| f.trim_end_matches(".xml").to_string());
         result.insert(
             name.to_string(),
@@ -410,8 +418,11 @@ fn extract_xlsx_comments(data: &[u8]) -> HashMap<String, HashMap<(usize, usize),
             continue;
         };
 
+        // Some programs keep the file in xl/comments/. Use the file name only.
         let sheet_key = comment_file
-            .trim_start_matches("xl/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(comment_file)
             .trim_end_matches(".xml")
             .to_string();
 
