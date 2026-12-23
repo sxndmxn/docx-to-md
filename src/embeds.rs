@@ -15,18 +15,33 @@ pub fn extract_image(
     docx: &DocxArchive,
     archive_path: &str,
     assets_dir: &Path,
+    used_names: &mut HashMap<String, String>,
 ) -> anyhow::Result<String> {
     let data = docx.read_file(archive_path)?;
 
-    let filename = Path::new(archive_path).file_name().map_or_else(
-        || "image.bin".to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
+    // Two images in different folders can have the same name. Keep both.
+    let mut filename = file_name_of(archive_path);
+    let mut number = 1;
+    while used_names.get(&filename).is_some_and(|p| p != archive_path) {
+        number += 1;
+        filename = format!("{number}-{}", file_name_of(archive_path));
+    }
+    used_names.insert(filename.clone(), archive_path.to_string());
 
+    std::fs::create_dir_all(assets_dir)
+        .with_context(|| format!("Failed to create {}", assets_dir.display()))?;
     let dest = assets_dir.join(&filename);
-    std::fs::write(dest, &data)?;
+    std::fs::write(&dest, &data).with_context(|| format!("Failed to write {}", dest.display()))?;
 
     Ok(format!("assets/{filename}"))
+}
+
+/// The last component of an archive path. It never contains a folder.
+fn file_name_of(archive_path: &str) -> String {
+    Path::new(archive_path).file_name().map_or_else(
+        || "image.bin".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// Extract and convert an embedded spreadsheet to markdown.

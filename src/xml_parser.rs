@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -16,11 +17,15 @@ const NS_V: &str = "urn:schemas-microsoft-com:vml";
 
 /// Convert the entire `document.xml` to markdown, resolving all embeds.
 pub fn convert_document(docx: &DocxArchive, assets_dir: &Path) -> anyhow::Result<String> {
-    let xml = docx.read_file_string("word/document.xml")?;
+    let xml = docx.read_xml(&docx.document_path)?;
     let doc = Document::parse(&xml).context("Failed to parse document.xml")?;
 
     let mut output = String::new();
-    let mut ctx = ConversionContext { docx, assets_dir };
+    let mut ctx = ConversionContext {
+        docx,
+        assets_dir,
+        image_names: HashMap::new(),
+    };
 
     let body = doc
         .descendants()
@@ -41,6 +46,8 @@ pub fn convert_document(docx: &DocxArchive, assets_dir: &Path) -> anyhow::Result
 struct ConversionContext<'a> {
     docx: &'a DocxArchive,
     assets_dir: &'a Path,
+    /// Maps an asset file name to the archive entry that it holds
+    image_names: HashMap<String, String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -308,7 +315,7 @@ fn extract_embeds_from_paragraph(
         {
             let path_str = path.to_string_lossy();
             if ctx.docx.has_file(&path_str) {
-                let md_path = embeds::extract_image(ctx.docx, &path_str, ctx.assets_dir)?;
+                let md_path = embeds::extract_image(ctx.docx, &path_str, ctx.assets_dir, &mut ctx.image_names)?;
                 let _ = write!(content, "![image]({md_path})\n\n");
             }
         }
@@ -342,7 +349,7 @@ fn extract_blip(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result<Opti
         .and_then(|n| n.attribute("descr"))
         .unwrap_or("image");
 
-    let md_path = embeds::extract_image(ctx.docx, &path_str, ctx.assets_dir)?;
+    let md_path = embeds::extract_image(ctx.docx, &path_str, ctx.assets_dir, &mut ctx.image_names)?;
     Ok(Some(format!("![{alt}]({md_path})\n\n")))
 }
 
@@ -366,7 +373,7 @@ fn extract_object(node: &Node, ctx: &mut ConversionContext) -> anyhow::Result<St
     Ok(String::new())
 }
 
-fn handle_embedded_file(ctx: &ConversionContext, archive_path: &str) -> anyhow::Result<String> {
+fn handle_embedded_file(ctx: &mut ConversionContext, archive_path: &str) -> anyhow::Result<String> {
     let path = Path::new(archive_path);
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
 
@@ -383,7 +390,7 @@ fn handle_embedded_file(ctx: &ConversionContext, archive_path: &str) -> anyhow::
             Ok(format!("```xml\n{text}\n```\n\n"))
         }
         Some(ext) if is_image_ext(ext) => {
-            let md_path = embeds::extract_image(ctx.docx, archive_path, ctx.assets_dir)?;
+            let md_path = embeds::extract_image(ctx.docx, archive_path, ctx.assets_dir, &mut ctx.image_names)?;
             Ok(format!("![embedded]({md_path})\n\n"))
         }
         _ => Ok(format!(
